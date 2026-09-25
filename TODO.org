@@ -1,8 +1,14 @@
 * tasks
 
-** re-use an existing container if it matches project?
+** avoid littering containers around
 
-is there any point isolating different claudes on the same project in different claudebox containers if they share their claude config dir? if not, we should probably either go fully-temporary on containers (destroy them at end of session by default) or fully shared & persistent (keep the container around until project destroyed or explicitly pruned, and re-use that container for every `claudebox` command in the same project).
+claudebox always tries to create a new container and it never removes them. This is dumb.
+
+Probably I should have one container per project dir and re-use it if it already exists. Alternatively, go fully-temporary and use --rm: destroy containers at end of session. I lean towards one persistent container per project.
+
+** persistent state between container images on same project?
+
+add an explicit persistent space within .local/state/claudebox/<PROJECT> to allow things to stay across container restarts?
 
 ** convert claudebox, buildbox into one script with subcommands
 
@@ -13,6 +19,12 @@ claudebox prune
 claudebox du
 
 Might be a good time to convert it from sh to Python for maintainability's sake.
+
+** GH token exfiltration from claudebox is too easy
+
+passing it in environment means it's readable even inside claude sandbox.
+minimum: put it somewhere else so it requires manual or auto approval.
+is it possible to do better without lots of work?
 
 ** make it easy to use a narrowly scoped github auth token
 
@@ -36,52 +48,12 @@ given a github url, clone the git repo. where, though?
 - make a directory specifically for git clones?
 - have a config file for this script that specifies?
 
-** build a convenient sandbox-exec command-line wrapper
-
-PR #6 open: bin/devbox + DEVBOX.md, written but never run on macOS.
-
-name (maybe): devbox?
-purpose: allow me to interact with a repo on macOS with less trust.
-
-example threats I'd like to defend against, at least a little:
-- malicious git hooks etc authored by prompt-injected LLM
-- malicious dependency/supply chain attack
-- honest mistakes in LLM- or human-written code
-
-defaults:
-
-- read/write access to cwd.
-
-- no network access. want a flag (--network=yes, --network=no) to control this.
-
-- read access to some reasonable selection of system dirs so I can run commands.
-
-- read access to some reasonable subset of my homedir so eg `git` still works; my current
-  ~/.claude/settings.json sandbox block might be helpful as a starting point:
-
-    "filesystem": {
-      "denyRead": [
-        "~/",
-        "/Users/"
-      ],
-      "allowRead": [
-        "~/.gitconfig",
-        "~/.gitexclude",
-        "~/.rustup/",
-        "~/.cargo/"
-      ]
-
-problem:
-- what about git push/pull? needs network. if I give it network, how do I defend against
-  exfiltration of eg github credentials? seems hard. solve this later; any sandbox is an
-  improvement over no sandbox.
-
 * things necessary to make this usable by other people than me
 
 ** put less into the image and make it configurable at container start time
 choices that are unique to me and don't belong in an image:
 
-- EDITOR=nano
+- EDITOR=nano-tiny
 - most of CLAUDE.md
 - the non-sandbox bits of claude/settings.json
 
