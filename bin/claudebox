@@ -30,27 +30,12 @@ import tempfile
 from datetime import datetime
 from pathlib import Path, PurePosixPath
 
-IMAGE = "claude"                # TODO: change to "claudebox"
-KEYCHAIN_SERVICE = "claudebox"
-KEYCHAIN_ACCOUNT = "oauth-token"
-KEYCHAIN_ITEM = ["-s", KEYCHAIN_SERVICE, "-a", KEYCHAIN_ACCOUNT]
-SECURITY = "/usr/bin/security"
-SECRET_TARGET = "/run/claudebox-secrets"
-SECRET_NAME = "oauth-token"
 
-# The keys `/logout` drops, leaving mcpOAuth (per-server MCP logins) alone.
-LOGIN_CREDENTIAL_KEYS = (
-    "claudeAiOauth",
-    "organizationUuid",
-    "trustedDeviceToken",
-    "enterpriseGateway",
-    "designOauth",
-)
-
-# What may go into the `security -i` command line below without quoting turning
-# into a guess.  Real tokens are `sk-ant-...` base64url; anything else is
-# refused rather than stored mangled.
-TOKEN_SAFE = re.compile(r"\A[A-Za-z0-9._~+/=:-]+\Z")
+# -------------------- COMMON --------------------
+# bin/ is meant to go on your PATH, so this script is usually reached through a
+# symlink; the directory of the *link* is the wrong place to look for buildbox,
+# and the wrong thing to compare the workspace against.
+SCRIPT_DIR = Path(os.path.realpath(__file__)).parent
 
 class Fail(Exception):
     """An error to report and exit 1 on."""
@@ -72,13 +57,25 @@ def ask(question: str, stream=None) -> str:
 def confirm(question: str) -> bool:
     return ask(question).startswith(("y", "Y"))
 
-# bin/ is meant to go on your PATH, so this script is usually reached through a
-# symlink; the directory of the *link* is the wrong place to look for buildbox,
-# and the wrong thing to compare the workspace against.
-SCRIPT_DIR = Path(os.path.realpath(__file__)).parent
+def atomic_write(path: Path, data: bytes) -> None:
+    """Replace `path` (mode 0600) by renaming a synced temp file over it, so a
+    failure leaves the old contents whole."""
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.")
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
 
 
-# ---------- WORKSPACE (CURRENT) DIRECTORY MUST BE REASONABLE ----------
+# -------------------- WORKSPACE (CURRENT) DIRECTORY MUST BE REASONABLE --------------------
 # 1. No commas or equals signs (they'd break --mount's option syntax).
 # 2. No home dirs or parents of homedirs.
 # 3. Doesn't contain claudebox's own scripts.
@@ -124,12 +121,10 @@ def check_workspace(cwd: str) -> None:
             f"‘{user_name(st.st_uid)}’, not ‘{user_name(os.getuid())}’."
         )
 
-# ---------- END WORKSPACE DIR CHECKS ----------
 
-def state_key(path: str) -> str:
-    """Directory name for a project's state: basename plus a hash of the path."""
-    digest = hashlib.sha256(os.fsencode(path)).hexdigest()[:12]
-    return f"{os.path.basename(path)}-{digest}"
+# -------------------- PROJECT STATE DIRECTORIES --------------------
+# Per-project Claude state (memories, transcripts, login), keyed by host path so
+# projects don't share it.  `claudebox gc` cleans up after moved/deleted projects.
 
 def state_root() -> Path:
     root = os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state")
@@ -137,21 +132,41 @@ def state_root() -> Path:
         raise Fail(f"Refusing to run: XDG_STATE_HOME (‘{root}’) is not an absolute path.")
     return Path(root) / "claudebox" / "projects"
 
-def mount_option(source, target: str, readonly: bool = False) -> str:
-    check_mountable(source)
-    option = f"type=bind,source={source},target={target}"
-    return option + ",readonly" if readonly else option
+def state_key(path: str) -> str:
+    """Directory name for a project's state: basename plus a hash of the path."""
+    digest = hashlib.sha256(os.fsencode(path)).hexdigest()[:12]
+    return f"{os.path.basename(path)}-{digest}"
+
+def read_path_file(path_file: Path) -> str:
+    return os.fsdecode(path_file.read_bytes().rstrip(b"\n"))
+
+def write_path_file(state_dir: Path, project: str) -> None:
+    atomic_write(state_dir / "path", os.fsencode(project) + b"\n")
 
 
-# ---------- CLAUDE AUTH TOKEN ----------
+# -------------------- CLAUDE AUTH TOKEN --------------------
 # An inference-only token (see `claudebox token`) beats a /login credential
 # here: it can only run models, so reading it buys a prompt injection no
 # connectors, cloud sessions or Remote Control.  It's mounted read-only, denied
 # to sandboxed commands by image/claude-managed-settings.json, and fed to claude
 # on a pipe by image/claude-wrapper.
 
+SECURITY = "/usr/bin/security"
+KEYCHAIN_SERVICE = "claudebox"
+KEYCHAIN_ACCOUNT = "oauth-token"
+KEYCHAIN_ITEM = ["-s", KEYCHAIN_SERVICE, "-a", KEYCHAIN_ACCOUNT]
+
+# What may go into the `security -i` command line below without quoting turning
+# into a guess.  Real tokens are `sk-ant-...` base64url; anything else is
+# refused rather than stored mangled.
+TOKEN_SAFE = re.compile(r"\A[A-Za-z0-9._~+/=:-]+\Z")
+
 def have_security() -> bool:
     return os.path.exists(SECURITY)
+
+def need_security() -> None:
+    if not have_security():
+        raise Fail(f"claudebox token: no ‘{SECURITY}’; this needs macOS.")
 
 def keychain_get_token() -> str:
     """The stored token, or "" if there is none (or no keychain to ask)."""
@@ -161,7 +176,6 @@ def keychain_get_token() -> str:
         stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
     )
     return proc.stdout.rstrip("\n") if proc.returncode == 0 else ""
-
 
 def keychain_store_token(token: str) -> None:
     # Piped to `security -i` rather than passed as arguments: a password on a
@@ -178,24 +192,58 @@ def keychain_store_token(token: str) -> None:
             "Check it in Keychain Access before relying on it."
         )
 
+def store_token_interactively() -> str:
+    need_security()
+    if shutil.which("claude") is None:
+        warn("claudebox token: no `claude` on PATH.")
+        warn("Install Claude Code on this Mac (https://claude.ai/install.sh), or run")
+        warn("`claude setup-token` elsewhere and paste the token here.")
+    else:
+        print("Running `claude setup-token`. It prints a token; copy it, then paste it below.")
+        print()
+        subprocess.run(["claude", "setup-token"])  # its failure is the user's to read
+        print()
 
-def atomic_write(path: Path, data: bytes) -> None:
-    """Replace `path` (mode 0600) by renaming a synced temp file over it, so a
-    failure leaves the old contents whole."""
-    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.")
     try:
-        with os.fdopen(fd, "wb") as f:
-            f.write(data)
-            f.flush()
-            os.fsync(f.fileno())
-        os.replace(tmp, path)
-    except BaseException:
-        try:
-            os.unlink(tmp)
-        except OSError:
-            pass
-        raise
+        token = getpass.getpass("Paste the token: ")
+    except EOFError:
+        token = ""
 
+    # Not a format check on Anthropic's behalf, just a nudge when an obviously
+    # wrong thing (a URL, a login code, a shell prompt) gets pasted.
+    if not token:
+        raise Fail("claudebox token: nothing pasted; keychain unchanged.")
+    if not TOKEN_SAFE.match(token):
+        raise Fail(
+            "claudebox token: that contains spaces or punctuation a token doesn't "
+            "have, so it isn't one; keychain unchanged."
+        )
+    if not token.startswith("sk-ant-"):
+        warn("claudebox token: warning: tokens normally start with ‘sk-ant-’; storing it anyway.")
+
+    keychain_store_token(token)
+    print("Stored. `claudebox` will use it; macOS may ask to allow access the first time.")
+    return token
+
+
+# -------------------- CLAUDEBOX RUN --------------------
+IMAGE = "claude"                # TODO: change to "claudebox"
+SECRET_TARGET = "/run/claudebox-secrets"
+SECRET_NAME = "oauth-token"
+
+def mount_option(source, target: str, readonly: bool = False) -> str:
+    check_mountable(source)
+    option = f"type=bind,source={source},target={target}"
+    return option + ",readonly" if readonly else option
+
+# The keys `/logout` drops, leaving mcpOAuth (per-server MCP logins) alone.
+LOGIN_CREDENTIAL_KEYS = (
+    "claudeAiOauth",
+    "organizationUuid",
+    "trustedDeviceToken",
+    "enterpriseGateway",
+    "designOauth",
+)
 
 def offer_login_credential_removal(creds: Path) -> None:
     """claude prefers the token, but a 401 sends it back to a stored login, so a
@@ -224,29 +272,21 @@ def offer_login_credential_removal(creds: Path) -> None:
     else:
         print("Removed. This does NOT revoke it: sign out of all sessions at claude.ai > Settings.")
 
-
-# ---------- END CLAUDE AUTH TOKEN ----------
-
-def container_name_base(directory_name: str) -> str:
-    """A short [a-z0-9_-] label, since names may become DNS hostnames."""
-    name = re.sub(r"[^a-z0-9_-]", "-", directory_name.lower())
-    name = re.sub(r"-+", "-", name)[:50]
-    return re.sub(r"(\A[^a-z0-9]+|[^a-z0-9]+\Z)", "", name)
-
-def name_taken(name: str) -> bool:
-    return subprocess.run(
-        ["container", "inspect", name],
-        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-    ).returncode == 0
-
 def pick_container_name(cwd: str) -> str:
-    base = container_name_base(os.path.basename(cwd))
+    # A short [a-z0-9_-] label, since names may become DNS hostnames.
+    base = re.sub(r"[^a-z0-9_-]", "-", os.path.basename(cwd).lower())
+    base = re.sub(r"-+", "-", base)[:50]
+    base = re.sub(r"(\A[^a-z0-9]+|[^a-z0-9]+\Z)", "", base)
     if not base:
         raise Fail(
             f"Refusing to run: can't make a container name from ‘{os.path.basename(cwd)}’; pass --name."
         )
     for candidate in [base] + [f"{base}-{n}" for n in range(1, 100)]:
-        if not name_taken(candidate):
+        inspect = subprocess.run(
+            ["container", "inspect", candidate],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        if inspect.returncode != 0:  # no container by that name
             return candidate
     raise Fail(f"Refusing to run: ‘{base}’ through ‘{base}-99’ are all taken; pass --name.")
 
@@ -275,9 +315,6 @@ def cmd_run(args: list) -> int:
     if shutil.which("container") is None:
         raise Fail("Refusing to run: no `container` on PATH. Is it installed?")
 
-    # Per-project Claude state (memories, transcripts, login), keyed by host
-    # path so projects don't share it.  `claudebox gc` cleans up after
-    # moved/deleted projects.
     state_dir = state_root() / state_key(cwd)
 
     container_options = [
@@ -333,18 +370,12 @@ def cmd_run(args: list) -> int:
         # that PAT displayed.
         return run_container(["container", "run"] + container_options + args + [IMAGE])
 
-
-# ---------- claudebox gc ----------
+
+# -------------------- CLAUDEBOX GC --------------------
 def disk_usage(path: Path) -> str:
     proc = subprocess.run(["/usr/bin/du", "-sh", path],
                           stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
     return proc.stdout.split("\t")[0] or "?"
-
-def read_path_file(path_file: Path) -> str:
-    return os.fsdecode(path_file.read_bytes().rstrip(b"\n"))
-
-def write_path_file(state_dir: Path, project: str) -> None:
-    atomic_write(state_dir / "path", os.fsencode(project) + b"\n")
 
 def move_state(directory: Path, new_path: str) -> None:
     dest = directory.parent / state_key(new_path)
@@ -436,9 +467,8 @@ def cmd_gc(args: list) -> int:
                     warn(f"Couldn't move ‘{directory}’ ({e.strerror}); left it alone.")
     return 0
 
-
-# ---------- claudebox token ----------
 
+# -------------------- CLAUDEBOX TOKEN --------------------
 TOKEN_USAGE = """\
 usage: claudebox token (set|get|status|delete)
 
@@ -449,43 +479,6 @@ usage: claudebox token (set|get|status|delete)
 
 The token is not revoked by `delete`; do that at claude.ai > Settings.\
 """
-
-def need_security() -> None:
-    if not have_security():
-        raise Fail(f"claudebox token: no ‘{SECURITY}’; this needs macOS.")
-
-def store_token_interactively() -> str:
-    need_security()
-    if shutil.which("claude") is None:
-        warn("claudebox token: no `claude` on PATH.")
-        warn("Install Claude Code on this Mac (https://claude.ai/install.sh), or run")
-        warn("`claude setup-token` elsewhere and paste the token here.")
-    else:
-        print("Running `claude setup-token`. It prints a token; copy it, then paste it below.")
-        print()
-        subprocess.run(["claude", "setup-token"])  # its failure is the user's to read
-        print()
-
-    try:
-        token = getpass.getpass("Paste the token: ")
-    except EOFError:
-        token = ""
-
-    # Not a format check on Anthropic's behalf, just a nudge when an obviously
-    # wrong thing (a URL, a login code, a shell prompt) gets pasted.
-    if not token:
-        raise Fail("claudebox token: nothing pasted; keychain unchanged.")
-    if not TOKEN_SAFE.match(token):
-        raise Fail(
-            "claudebox token: that contains spaces or punctuation a token doesn't "
-            "have, so it isn't one; keychain unchanged."
-        )
-    if not token.startswith("sk-ant-"):
-        warn("claudebox token: warning: tokens normally start with ‘sk-ant-’; storing it anyway.")
-
-    keychain_store_token(token)
-    print("Stored. `claudebox` will use it; macOS may ask to allow access the first time.")
-    return token
 
 def cmd_token(args: list) -> int:
     action = args[0] if args else ""
@@ -524,8 +517,8 @@ def cmd_token(args: list) -> int:
     warn(TOKEN_USAGE)
     return 2
 
-
-# ---------- ENTRY POINT ----------
+
+# -------------------- ENTRY POINT --------------------
 USAGE = """\
 usage: claudebox [container-run-option ...]    run Claude in this directory
        claudebox gc                            list and clean up project state
@@ -564,7 +557,6 @@ def main(argv: list) -> int:
     except OSError as e:
         warn(f"claudebox: {e.strerror}" + (f": ‘{e.filename}’" if e.filename else ""))
         return 1
-
 
 if __name__ == "__main__":
     sys.exit(main(sys.argv[1:]))
