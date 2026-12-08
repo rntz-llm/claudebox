@@ -21,3 +21,11 @@ would be nice if my prompt INDICATED I was in a devbox - like being in a venv.
 probably just need to add .zhist to default allow-write, or find a way to get zsh not to try to write .zhist. Security concerns if .zhist is writeable?
 
 Claude wants me to note: it's determined by $HISTFILE, default is .zsh_history, also ~/.zsh_sessions which zsh writes per-session. Any fix should cover shell's history locations generally.
+
+** allow specific unix sockets (e.g. postgres)
+
+Currently every unix socket is denied except syslog's and (with --network=yes) mDNSResponder's. `--allow-write` and `--network=yes` don't help: connecting is `network-outbound` on the socket path, not a file write. So `/private/tmp/.s.PGSQL.5432` is denied ("Sandbox: Python deny(1) network-outbound").
+
+Workaround for now: connect over TCP, `PGHOST=127.0.0.1 devbox --network=yes ...`.
+
+Idea: a directive (`--allow-socket PATH` / `allow-connect PATH` in the rules file) that emits `(allow network-outbound (literal "PATH"))` after the blanket `(deny network* (subpath "/"))` in UNIX_SOCKETS. Needs a DEVBOX.md caveat like `--allow-write ~`: a socket in a shared dir reaches a process outside the sandbox (Postgres can run commands for whoever connects). Decide literal vs subpath, and whether it should require --network=yes.
